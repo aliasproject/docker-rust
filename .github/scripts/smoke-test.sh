@@ -50,7 +50,7 @@ cleanup() {
     # The app's files belong to $uid, but a failed run can leave some that
     # don't; remove them as root from inside a container to be sure.
     docker run --rm --user 0 -v "$work:/w" --entrypoint sh "$image" -c 'rm -rf /w/* /w/.[!.]*' >/dev/null 2>&1 || true
-    rm -rf "$work"
+    rm -rf "$work" || true
 }
 trap cleanup EXIT
 
@@ -95,6 +95,13 @@ app="$work/example-app"
 [ -f "$app/package.json" ] || fail "laravel new made no package.json"
 # A cloned project arrives without node_modules; start from that.
 rm -rf "$app/node_modules"
+
+step "waiting for Postgres"
+for _ in $(seq 1 60); do
+    docker exec "$prefix-db" pg_isready -q -U app -d app 2>/dev/null && break
+    sleep 1
+done
+docker exec "$prefix-db" pg_isready -q -U app -d app || fail "Postgres didn't start"
 
 step "laravel migrate without laravel dev"
 docker run --rm --user "$uid:0" --network "$prefix" -v "$app:/app" \
@@ -142,7 +149,10 @@ echo "// smoke test edit" >>"$main"
 start=$(date +%s)
 restarted=
 while [ $(( $(date +%s) - start )) -lt "$restart_timeout" ]; do
-    if [[ "$(logs --since "$since")" == *'restarting due to changes'* ]]; then
+    # The old server keeps answering /up until nodemon has killed it, so
+    # wait for cargo to finish the new build after the restart too.
+    recent=$(logs --since "$since")
+    if [[ "$recent" == *'restarting due to changes'* && "${recent#*restarting due to changes}" == *Finished* ]]; then
         restarted=1
         break
     fi

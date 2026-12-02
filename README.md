@@ -28,10 +28,10 @@ A Laravel for Rust app ships to production as one release binary, built by the a
 
 ## Checks and publishing
 
-`.github/workflows/build.yml` builds the image on a native amd64 runner and a native arm64 runner, on every pull request, every push to `main`, every Monday and on demand. On each, `.github/scripts/smoke-test.sh` makes a new app with `laravel new --rust`, runs it with `laravel dev` as a UID other than the image's default, and checks that `/up` answers, that an edit restarts the server, that the files belong to the calling user and that `docker stop` is prompt. Run it by hand against any local tag:
+`.github/workflows/build.yml` builds the image on a native amd64 runner and a native arm64 runner, on pull requests and pushes to `main` (except changes to Markdown files only), every Monday and on demand. On each, `.github/scripts/smoke-test.sh` makes a new app with `laravel new --rust`, runs it with `laravel dev` as a UID other than the image's default, and checks that `/up` answers, that an edit restarts the server, that the files belong to the calling user and that `docker stop` is prompt. Run it by hand against any local tag:
 
 ```sh
 .github/scripts/smoke-test.sh laravel-rust:dev
 ```
 
-Publishing is off. To turn it on, set the repository variable `PUBLISH_IMAGES` to `true`. Then pushes to `main`, the weekly rebuild and manual runs push each architecture's image by digest, smoke-test that exact image, and tag the pair as `dev` and `dev-<commit>` only once both pass. Pull requests never publish. After the first publish, make the `laravel-rust` package public in its GHCR settings, because Ingot pulls without logging in.
+Publishing is off. To turn it on, set the repository variable `PUBLISH_IMAGES` to `true`. Then pushes to `main`, the weekly rebuild and manual runs on `main` push each architecture's image by digest, smoke-test that exact image, and tag the pair as `dev` and `dev-<commit>` only once both pass. Pull requests never publish. After the first publish, make the `laravel-rust` package public in its GHCR settings, because Ingot pulls without logging in.

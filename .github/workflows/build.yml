@@ -5,7 +5,7 @@ name: Build
 #
 # Publishing is off until the repository variable PUBLISH_IMAGES is "true"
 # (Settings > Secrets and variables > Actions > Variables). With it on, a
-# push to main, the weekly rebuild or a manual run also pushes each
+# push to main, the weekly rebuild or a manual run on main also pushes each
 # architecture's image by digest before its smoke test, and tags the
 # multi-arch image only once both have passed. Pull requests never publish.
 on:
@@ -30,12 +30,16 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/laravel-rust
-  PUBLISH: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' }}
+  # Only from main: a manual run on another branch must not move `dev`.
+  PUBLISH: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
 jobs:
   build:
     name: build (${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # A hung laravel new or npm install would otherwise hold the runner
+    # for GitHub's 6-hour default.
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -112,8 +116,14 @@ jobs:
   # Puts the two tested digests under one multi-arch tag.
   publish:
     needs: build
-    if: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' }}
+    if: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Never cancelled part-way (the workflow's group cancels older runs):
+    # `dev` and `dev-<sha>` are written together and shouldn't split.
+    concurrency:
+      group: publish-laravel-rust-dev
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
