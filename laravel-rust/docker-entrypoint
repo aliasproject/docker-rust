@@ -1,0 +1,20 @@
+#!/bin/sh
+# `laravel dev` runs the app's `npm run dev` (server, queue worker and Vite
+# under concurrently and nodemon), so it needs node_modules, and nothing
+# else installs them in a project that was cloned rather than made with
+# `laravel new`. Install them before `laravel dev` when npm hasn't (no
+# node_modules/.package-lock.json, which npm writes once an install has
+# finished). Other commands (`laravel migrate`, a shell) start as they are.
+# After a lockfile change, run `npm ci` in the container yourself.
+set -e
+
+if [ "$1" = laravel ] && [ "$2" = dev ] && [ -f package.json ] && [ ! -f node_modules/.package-lock.json ]; then
+    echo "docker-entrypoint: node_modules isn't installed, installing it" >&2
+    if [ -f package-lock.json ]; then
+        npm ci --no-audit --no-fund
+    else
+        npm install --no-audit --no-fund
+    fi
+fi
+
+exec "$@"

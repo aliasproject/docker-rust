@@ -1,0 +1,106 @@
+# syntax=docker/dockerfile:1
+#
+# Development image for Laravel for Rust apps (the laravel-rust crate), as
+# Ingot runs them: the project is bind-mounted at /app and `laravel dev`
+# serves it. That command runs the app's `npm run dev`, which in a new
+# Laravel for Rust app restarts `cargo run` on every change to src/,
+# Cargo.toml, Cargo.lock or .env, runs a queue worker, and runs Vite.
+#
+# Build context: this folder.
+#
+# Not for production: a Laravel for Rust app ships as one release binary
+# (see the app's own Dockerfile).
+ARG RUST_VERSION=1.99
+ARG NODE_VERSION=24
+FROM node:${NODE_VERSION}-bookworm-slim AS node
+
+FROM rust:${RUST_VERSION}-bookworm
+
+LABEL maintainer="Michael Aguiar <mike@aliasproject.com>"
+
+# The Laravel CLI (`laravel dev`, `laravel migrate`, ...). Pinned to a
+# release of laravel/cli-releases and checked against its published
+# sha256.sum, instead of piping laravel.com/install.sh to a shell. There
+# are only glibc builds for arm64, which is why this image is Debian, not
+# Alpine.
+ARG LARAVEL_CLI_VERSION=0.3.0
+ARG LARAVEL_CLI_SHA256_AMD64=b9271c4f929a24875c915681fe0d004139e004d4d4ade95c743569066b98ce69
+ARG LARAVEL_CLI_SHA256_ARM64=005faf367ee41acd30b39bf7e86654fa37474c67ad662ec86392e48932840525
+ARG TARGETARCH
+
+# Node and npm for Vite, copied from the official image (same Debian
+# release, so the same glibc).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+
+RUN set -eux; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    node --version; npm --version; \
+    \
+    # TARGETARCH is only set by BuildKit; the legacy builder leaves it empty.
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+        amd64) target=x86_64-unknown-linux-gnu; sha256=$LARAVEL_CLI_SHA256_AMD64 ;; \
+        arm64) target=aarch64-unknown-linux-gnu; sha256=$LARAVEL_CLI_SHA256_ARM64 ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    archive="laravel-cli-$target.tar.xz"; \
+    curl -fsSLo "/tmp/$archive" "https://github.com/laravel/cli-releases/releases/download/v$LARAVEL_CLI_VERSION/$archive"; \
+    echo "$sha256  /tmp/$archive" | sha256sum -c -; \
+    mkdir /tmp/laravel-cli; \
+    tar -xJf "/tmp/$archive" -C /tmp/laravel-cli; \
+    install -m 0755 "$(find /tmp/laravel-cli -type f -name laravel | head -n1)" /usr/local/bin/laravel; \
+    rm -rf /tmp/laravel-cli "/tmp/$archive"; \
+    laravel --version; \
+    \
+    rustup component add rustfmt clippy; \
+    # The official image leaves RUSTUP_HOME world-writable so any user can
+    # install a toolchain or component (an app's rust-toolchain.toml can ask
+    # for one); keep that true for what was just added as root. Only the
+    # files that aren't yet: a chmod on the rest could copy the whole
+    # toolchain into this layer.
+    find "$RUSTUP_HOME" ! -perm -o+w -exec chmod a+w {} +; \
+    \
+    # tini runs as PID 1 and (with -g) passes signals to the whole process
+    # group, so `docker stop` (and Ingot's idle stop) reaches laravel dev
+    # and its nodemon and cargo children instead of waiting out the timeout
+    # and killing them mid-build.
+    apt-get update; \
+    apt-get install -y --no-install-recommends tini; \
+    rm -rf /var/lib/apt/lists/*; \
+    \
+    # Ingot mounts shared volumes at these folders so downloaded crates and
+    # compiled dependencies outlive the container (new Laravel for Rust apps
+    # set Cargo's build-dir to {cargo-cache-home}/build/laravel-rust). A new
+    # volume takes the ownership and mode of the folder it is mounted on,
+    # and the container runs as the host user's UID in group 0, so the
+    # folders must exist here, writable by group 0. (The rest of CARGO_HOME
+    # is already world-writable in the official image.)
+    mkdir -p "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME/build"; \
+    chgrp 0 "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME/build"; \
+    chmod 2775 "$CARGO_HOME/registry" "$CARGO_HOME/git" "$CARGO_HOME/build"; \
+    \
+    # A home for whatever UID the container runs as: npm's cache and the
+    # Laravel CLI's config live under $HOME.
+    mkdir -p /home/app; \
+    chgrp 0 /home/app; \
+    chmod 2775 /home/app
+
+ENV HOME=/home/app \
+    SERVER_HOST=0.0.0.0 \
+    SERVER_PORT=80
+
+WORKDIR /app
+
+# Ingot runs the container as the host user's UID in group 0, so files the
+# app writes to /app (target/, public/build/, storage/) belong to that
+# user. Without Ingot, pass --user "$(id -u):0" for the same.
+USER 1000:0
+
+COPY docker-entrypoint /usr/local/bin/docker-entrypoint
+
+EXPOSE 80
+
+ENTRYPOINT ["tini", "-g", "--", "docker-entrypoint"]
+CMD ["laravel", "dev"]
