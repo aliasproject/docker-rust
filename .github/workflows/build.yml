@@ -22,9 +22,10 @@ on:
   workflow_dispatch:
 
 # A newer push supersedes whatever this workflow is still building for an
-# older commit of the same branch or pull request. Runs on main queue
-# instead of cancelling each other, because a cancelled run could stop
-# its publish job between the `dev` and `dev-<sha>` tags.
+# older commit of the same branch or pull request. On main a running run
+# is never cancelled, because it could stop its publish job between the
+# `dev` and `dev-<sha>` tags; a newer run waits for it (and a run still
+# waiting is replaced by a newer one, so that commit gets no `dev-<sha>`).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
