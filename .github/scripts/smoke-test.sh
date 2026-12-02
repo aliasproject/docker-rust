@@ -29,6 +29,11 @@ image=$1
 up_timeout=${SMOKE_UP_TIMEOUT:-900}
 restart_timeout=${SMOKE_RESTART_TIMEOUT:-300}
 
+# Logs are read into a variable before searching: with pipefail,
+# `docker logs | grep -q` fails whenever grep exits at its first match
+# before docker logs has finished writing.
+logs() { docker logs "$@" "$prefix-app" 2>&1 || true; }
+
 fail() { echo "SMOKE TEST FAILED ($image): $*" >&2; exit 1; }
 step() { echo "--- $*"; }
 
@@ -109,7 +114,7 @@ wait_up() {
     while :; do
         code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$url" || true)
         [ "$code" = 200 ] && return 0
-        docker ps -q -f "name=^$prefix-app\$" | grep -q . || return 1
+        [ -n "$(docker ps -q -f "name=^$prefix-app\$")" ] || return 1
         [ $(( $(date +%s) - start )) -lt "$timeout" ] || return 1
         sleep 5
     done
@@ -122,7 +127,7 @@ if ! wait_up "$up_timeout"; then
 fi
 echo "/up answered 200 after $(( $(date +%s) - start ))s"
 
-docker logs "$prefix-app" 2>&1 | grep -q "docker-entrypoint: node_modules isn't installed" \
+[[ "$(logs)" == *"docker-entrypoint: node_modules isn't installed"* ]] \
     || fail "the entrypoint didn't install node_modules"
 for path in target node_modules; do
     owner=$(stat -c %u "$app/$path") || fail "$path is missing"
@@ -137,7 +142,7 @@ echo "// smoke test edit" >>"$main"
 start=$(date +%s)
 restarted=
 while [ $(( $(date +%s) - start )) -lt "$restart_timeout" ]; do
-    if docker logs --since "$since" "$prefix-app" 2>&1 | grep -q 'restarting due to changes'; then
+    if [[ "$(logs --since "$since")" == *'restarting due to changes'* ]]; then
         restarted=1
         break
     fi
