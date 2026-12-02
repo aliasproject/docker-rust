@@ -96,12 +96,14 @@ app="$work/example-app"
 # A cloned project arrives without node_modules; start from that.
 rm -rf "$app/node_modules"
 
+# Over TCP, as the app connects: during its first start the image runs
+# a temporary server on the Unix socket only.
 step "waiting for Postgres"
 for _ in $(seq 1 60); do
-    docker exec "$prefix-db" pg_isready -q -U app -d app 2>/dev/null && break
+    docker exec "$prefix-db" pg_isready -h 127.0.0.1 -q -U app -d app 2>/dev/null && break
     sleep 1
 done
-docker exec "$prefix-db" pg_isready -q -U app -d app || fail "Postgres didn't start"
+docker exec "$prefix-db" pg_isready -h 127.0.0.1 -q -U app -d app || fail "Postgres didn't start"
 
 step "laravel migrate without laravel dev"
 docker run --rm --user "$uid:0" --network "$prefix" -v "$app:/app" \

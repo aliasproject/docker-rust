@@ -22,10 +22,12 @@ on:
   workflow_dispatch:
 
 # A newer push supersedes whatever this workflow is still building for an
-# older commit of the same branch or pull request.
+# older commit of the same branch or pull request. Runs on main queue
+# instead of cancelling each other, because a cancelled run could stop
+# its publish job between the `dev` and `dev-<sha>` tags.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   REGISTRY: ghcr.io
@@ -119,8 +121,7 @@ jobs:
     if: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Never cancelled part-way (the workflow's group cancels older runs):
-    # `dev` and `dev-<sha>` are written together and shouldn't split.
+    # One publish at a time, across all runs.
     concurrency:
       group: publish-laravel-rust-dev
       cancel-in-progress: false
