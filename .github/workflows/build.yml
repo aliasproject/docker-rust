@@ -1,0 +1,170 @@
+name: Build
+
+# Builds the Laravel for Rust dev image on a native runner for each
+# architecture and boots it with a new app (.github/scripts/smoke-test.sh).
+#
+# Publishing is off until the repository variable PUBLISH_IMAGES is "true"
+# (Settings > Secrets and variables > Actions > Variables). With it on, a
+# push to main, the weekly rebuild or a manual run on main also pushes each
+# architecture's image by digest before its smoke test, and tags the
+# multi-arch image only once both have passed. Pull requests never publish.
+on:
+  pull_request:
+    paths-ignore: ["**.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  # Weekly rebuild, so fixes in the rust and node base images and Debian's
+  # packages reach the tag without a Dockerfile change. Scheduled runs skip
+  # the layer cache.
+  schedule:
+    - cron: "0 11 * * 1" # Mondays 11:00 UTC
+  workflow_dispatch:
+
+# A newer push supersedes whatever this workflow is still building for an
+# older commit of the same branch or pull request. On main a running run
+# is never cancelled, because it could stop its publish job between the
+# `dev` and `dev-<sha>` tags; a newer run waits for it (and a run still
+# waiting is replaced by a newer one, so that commit gets no `dev-<sha>`).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/laravel-rust
+  # Only from main: a manual run on another branch must not move `dev`.
+  PUBLISH: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # A hung laravel new or npm install would otherwise hold the runner
+    # for GitHub's 6-hour default.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        id: build_local
+        if: ${{ env.PUBLISH != 'true' }}
+        uses: docker/build-push-action@v7
+        with:
+          context: laravel-rust
+          file: laravel-rust/Dockerfile.dev
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: laravel-rust:test
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=gha,scope=laravel-rust-dev-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=laravel-rust-dev-${{ matrix.arch }}
+
+      - name: Log in to GHCR
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # By digest only, with no tag: the smoke test below runs this exact
+      # image, and the merge job tags it only if both architectures pass.
+      - name: Build and push by digest
+        id: build_push
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: docker/build-push-action@v7
+        with:
+          context: laravel-rust
+          file: laravel-rust/Dockerfile.dev
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=gha,scope=laravel-rust-dev-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=laravel-rust-dev-${{ matrix.arch }}
+
+      - name: Smoke test
+        env:
+          IMAGE: ${{ env.PUBLISH == 'true' && format('{0}/{1}@{2}', env.REGISTRY, env.IMAGE_NAME, steps.build_push.outputs.digest) || 'laravel-rust:test' }}
+        run: .github/scripts/smoke-test.sh "$IMAGE"
+
+      - name: Export digest
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-laravel-rust-dev-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Puts the two tested digests under one multi-arch tag.
+  publish:
+    needs: build
+    if: ${{ vars.PUBLISH_IMAGES == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One publish at a time, across all runs.
+    concurrency:
+      group: publish-laravel-rust-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Exact artifact names: a missing architecture fails here instead of
+      # publishing a single-arch tag.
+      - name: Download digest (amd64)
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests/amd64
+          name: digest-laravel-rust-dev-amd64
+
+      - name: Download digest (arm64)
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests/arm64
+          name: digest-laravel-rust-dev-arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `dev` is the tag Ingot runs (project.LaravelRustImage); `dev-<sha>`
+      # pins this exact build.
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          test "$(find amd64 -type f | wc -l)" -eq 1
+          test "$(find arm64 -type f | wc -l)" -eq 1
+          amd64=$(find amd64 -type f -printf '%f')
+          arm64=$(find arm64 -type f -printf '%f')
+          docker buildx imagetools create \
+            -t "$REGISTRY/$IMAGE_NAME:dev" \
+            -t "$REGISTRY/$IMAGE_NAME:dev-$GITHUB_SHA" \
+            "$REGISTRY/$IMAGE_NAME@sha256:${amd64}" \
+            "$REGISTRY/$IMAGE_NAME@sha256:${arm64}"
